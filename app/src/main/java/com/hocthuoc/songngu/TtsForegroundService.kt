@@ -1,470 +1,253 @@
 package com.hocthuoc.songngu
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.os.Binder
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
+import android.os.Environment
 import android.os.IBinder
-import android.os.Looper
-import android.os.PowerManager
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.support.v4.media.MediaMetadataCompat
-import android.support.v4.media.session.MediaSessionCompat
-import android.support.v4.media.session.PlaybackStateCompat
-import androidx.core.app.NotificationCompat
-import androidx.media.app.NotificationCompat.MediaStyle
-import org.json.JSONArray
-import org.json.JSONObject
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
+import android.provider.MediaStore
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import java.io.File
 
-class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
+class MainActivity : AppCompatActivity() {
 
-    companion object {
-        const val CHANNEL_ID = "hoc_thuoc_tts_channel"
-        const val NOTIF_ID = 1001
+    private lateinit var webView: WebView
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var ttsService: TtsForegroundService? = null
+    private var isServiceBound = false
+    private var lastBackPressMs = 0L
 
-        const val ACTION_PREV = "com.hocthuoc.songngu.ACTION_PREV"
-        const val ACTION_TOGGLE = "com.hocthuoc.songngu.ACTION_TOGGLE"
-        const val ACTION_NEXT = "com.hocthuoc.songngu.ACTION_NEXT"
-        const val ACTION_STOP = "com.hocthuoc.songngu.ACTION_STOP"
-
-        @Volatile
-        var jsBridgeEvaluator: ((String) -> Unit)? = null
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback ?: return@registerForActivityResult
+        filePathCallback = null
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        callback.onReceiveValue(uris)
     }
 
-    inner class LocalBinder : Binder() {
-        fun getService(): TtsForegroundService = this@TtsForegroundService
-    }
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Permission result handled silently */ }
 
-    private val binder = LocalBinder()
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val speakSeq = AtomicLong(0L)
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as? TtsForegroundService.LocalBinder
+            ttsService = binder?.getService()
+            isServiceBound = true
+        }
 
-    private var tts: TextToSpeech? = null
-    @Volatile private var isTtsReady = false
-    private var pendingSpeakTask: Runnable? = null
-
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var mediaSession: MediaSessionCompat? = null
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus = false
-
-    private var isPlayingState = false
-    private var currentTitle = "Học Thuộc Song Ngữ"
-    private var currentSubtitle = "Sẵn sàng đọc ngầm"
-    private var isForegroundStarted = false
-
-    private val delayRunnables = mutableMapOf<String, Runnable>()
-
-    // Dùng duy nhất 1 listener để Android không tự bắn AUDIOFOCUS_LOSS ngược lại chính app
-    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                hasAudioFocus = false
-                sendMediaControl("stop")
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                hasAudioFocus = false
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                hasAudioFocus = true
-            }
+        override fun onServiceDisconnected(name: ComponentName?) {
+            ttsService = null
+            isServiceBound = false
         }
     }
 
-    override fun onCreate() {
-        super.onCreate()
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        createNotificationChannel()
-        initMediaSession()
-        tts = TextToSpeech(this, this)
-    }
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
 
-    override fun onBind(intent: Intent?): IBinder = binder
+        requestNotificationPermissionIfNeeded()
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_PREV -> sendMediaControl("prev")
-            ACTION_TOGGLE -> sendMediaControl("toggle")
-            ACTION_NEXT -> sendMediaControl("next")
-            ACTION_STOP -> {
-                stopSpeaking()
-                setPlayingState(false, currentTitle, "Đã dừng")
-                sendMediaControl("stop")
+        val serviceIntent = Intent(this, TtsForegroundService::class.java)
+        startService(serviceIntent)
+        bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+
+        webView = WebView(this)
+        setContentView(webView)
+
+        TtsForegroundService.jsBridgeEvaluator = { script ->
+            if (!isDestroyed) {
+                webView.evaluateJavascript(script, null)
             }
         }
-        return START_STICKY
-    }
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            isTtsReady = true
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    val uid = utteranceId ?: return
-                    evalJs("window._onNativeTtsStart && window._onNativeTtsStart(${JSONObject.quote(uid)});")
-                }
-
-                override fun onDone(utteranceId: String?) {
-                    val uid = utteranceId ?: return
-                    evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(uid)});")
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    val uid = utteranceId ?: return
-                    evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(uid)});")
-                }
-
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    val uid = utteranceId ?: return
-                    evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(uid)});")
-                }
-            })
-            evalJs("typeof populateVoices === 'function' && populateVoices();")
-            pendingSpeakTask?.let {
-                mainHandler.post(it)
-                pendingSpeakTask = null
-            }
-        }
-    }
-
-    private fun evalJs(script: String) {
-        mainHandler.post {
-            jsBridgeEvaluator?.invoke(script)
-        }
-    }
-
-    private fun sendMediaControl(action: String) {
-        evalJs("window.androidMediaControl && window.androidMediaControl(${JSONObject.quote(action)});")
-    }
-
-    private fun acquireWakeLock() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HocThuocSongNgu::TtsWakeLock")
-            wakeLock?.setReferenceCounted(false)
-        }
-        if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(4 * 60 * 60 * 1000L)
-        }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {}
-    }
-
-    private fun ensureAudioFocus() {
-        if (hasAudioFocus) return
-        val am = audioManager ?: return
-        val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
-                .build()
-                .also { audioFocusRequest = it }
-            am.requestAudioFocus(req)
-        } else {
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            allowFileAccess = true
+            allowContentAccess = true
             @Suppress("DEPRECATION")
-            am.requestAudioFocus(
-                audioFocusChangeListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN
-            )
+            allowFileAccessFromFileURLs = true
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = true
+            mediaPlaybackRequiresUserGesture = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
         }
-        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-    }
 
-    private fun abandonAudioFocus() {
-        if (!hasAudioFocus && audioFocusRequest == null) return
-        val am = audioManager ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(audioFocusChangeListener)
-            }
-        } catch (_: Exception) {}
-        hasAudioFocus = false
-    }
+        webView.addJavascriptInterface(AndroidTtsBridge(), "AndroidTTS")
 
-    fun speakWithVoice(text: String, langTag: String, voiceName: String, rate: Float, utteranceId: String) {
-        val mySeq = speakSeq.incrementAndGet()
-        val task = Runnable {
-            if (mySeq != speakSeq.get()) return@Runnable
-            val cleaned = text.trim()
-            if (cleaned.isEmpty()) {
-                evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(utteranceId)});")
-                return@Runnable
-            }
-            val engine = tts
-            if (engine == null) {
-                evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(utteranceId)});")
-                return@Runnable
-            }
-
-            ensureAudioFocus()
-            acquireWakeLock()
-
-            var voiceApplied = false
-            if (voiceName.isNotBlank()) {
-                try {
-                    val match = engine.voices?.firstOrNull { it.name == voiceName }
-                    if (match != null) {
-                        val rc = engine.setVoice(match)
-                        voiceApplied = (rc == TextToSpeech.SUCCESS)
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("plecoapi://")) {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: Exception) {
+                        Toast.makeText(this@MainActivity, "Không mở được liên kết ngoài", Toast.LENGTH_SHORT).show()
                     }
-                } catch (_: Exception) {}
-            }
-            if (!voiceApplied) {
-                try {
-                    val locale = when {
-                        langTag.startsWith("zh", ignoreCase = true) -> Locale.SIMPLIFIED_CHINESE
-                        langTag.startsWith("vi", ignoreCase = true) -> Locale("vi", "VN")
-                        else -> Locale.forLanguageTag(langTag)
-                    }
-                    engine.language = locale
-                } catch (_: Exception) {}
-            }
-            try {
-                engine.setSpeechRate(rate.coerceIn(0.3f, 6.0f))
-            } catch (_: Exception) {}
-
-            val maxLen = try {
-                TextToSpeech.getMaxSpeechInputLength().coerceAtLeast(500)
-            } catch (_: Exception) { 3500 }
-            val safeText = if (cleaned.length > maxLen) cleaned.substring(0, maxLen) else cleaned
-
-            val params = Bundle().apply {
-                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-            }
-            val speakResult = try {
-                engine.speak(safeText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            } catch (_: Exception) {
-                TextToSpeech.ERROR
-            }
-            if (speakResult == TextToSpeech.ERROR) {
-                evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(utteranceId)});")
+                    return true
+                }
+                return false
             }
         }
 
-        mainHandler.post {
-            if (isTtsReady) {
-                task.run()
-            } else {
-                pendingSpeakTask = task
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = filePathCallback
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                return try {
+                    fileChooserLauncher.launch(Intent.createChooser(intent, "Chọn tệp (.epub, .docx, .ttf, .txt)"))
+                    true
+                } catch (_: Exception) {
+                    this@MainActivity.filePathCallback = null
+                    false
+                }
             }
         }
-    }
 
-    fun stopSpeaking() {
-        speakSeq.incrementAndGet()
-        mainHandler.post {
-            pendingSpeakTask = null
-            cancelDelaysOnMain()
-            try { tts?.stop() } catch (_: Exception) {}
-        }
-    }
-
-    fun scheduleDelay(delayMs: Long, delayId: String) {
-        mainHandler.post {
-            val r = Runnable {
-                delayRunnables.remove(delayId)
-                evalJs("window._onNativeDelayDone && window._onNativeDelayDone(${JSONObject.quote(delayId)});")
-            }
-            delayRunnables.remove(delayId)?.let { mainHandler.removeCallbacks(it) }
-            delayRunnables[delayId] = r
-            mainHandler.postDelayed(r, delayMs.coerceAtLeast(0L))
-        }
-    }
-
-    fun cancelDelays() {
-        mainHandler.post { cancelDelaysOnMain() }
-    }
-
-    private fun cancelDelaysOnMain() {
-        delayRunnables.values.forEach { mainHandler.removeCallbacks(it) }
-        delayRunnables.clear()
-    }
-
-    fun getVoicesJson(): String {
-        val arr = JSONArray()
-        val voices = try { tts?.voices } catch (_: Exception) { null } ?: return "[]"
-        for (v in voices) {
-            if (v.isNetworkConnectionRequired && v.quality < 200) continue
-            val lang = v.locale?.toLanguageTag() ?: ""
-            if (lang.startsWith("vi", true) || lang.startsWith("zh", true) || lang.startsWith("en", true)) {
-                val obj = JSONObject()
-                obj.put("name", v.name)
-                obj.put("lang", lang)
-                val shortLabel = v.locale?.getDisplayName(Locale("vi", "VN")) ?: v.name
-                obj.put("label", "$shortLabel [${v.name.takeLast(8)}]")
-                arr.put(obj)
-            }
-        }
-        return arr.toString()
-    }
-
-    fun setPlayingState(playing: Boolean, title: String, subtitle: String) {
-        mainHandler.post {
-            isPlayingState = playing
-            if (title.isNotBlank()) currentTitle = title
-            if (subtitle.isNotBlank()) currentSubtitle = subtitle
-
-            updateMediaSessionState()
-
-            if (playing) {
-                ensureAudioFocus()
-                acquireWakeLock()
-                val notif = buildNotification()
-                if (!isForegroundStarted) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                    } else {
-                        startForeground(NOTIF_ID, notif)
-                    }
-                    isForegroundStarted = true
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 1800L) {
+                    finish()
                 } else {
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIF_ID, notif)
+                    lastBackPressMs = now
+                    Toast.makeText(this@MainActivity, "Bấm quay lại lần nữa để thoát (app vẫn đọc ngầm nếu đang bật)", Toast.LENGTH_SHORT).show()
                 }
-            } else {
-                abandonAudioFocus()
-                releaseWakeLock()
-                if (isForegroundStarted) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        stopForeground(true)
-                    }
-                    isForegroundStarted = false
-                }
+            }
+        })
+
+        webView.loadUrl("file:///android_asset/index.html")
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }
 
-    private fun initMediaSession() {
-        mediaSession = MediaSessionCompat(this, "HocThuocSongNguSession").apply {
-            setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() { sendMediaControl("play") }
-                override fun onPause() { sendMediaControl("pause") }
-                override fun onStop() { sendMediaControl("stop") }
-                override fun onSkipToNext() { sendMediaControl("next") }
-                override fun onSkipToPrevious() { sendMediaControl("prev") }
-            })
-            isActive = true
-        }
-    }
-
-    private fun updateMediaSessionState() {
-        val session = mediaSession ?: return
-        val state = if (isPlayingState) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        val actions = PlaybackStateCompat.ACTION_PLAY or
-            PlaybackStateCompat.ACTION_PAUSE or
-            PlaybackStateCompat.ACTION_PLAY_PAUSE or
-            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackStateCompat.ACTION_STOP
-
-        session.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setActions(actions)
-                .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
-                .build()
-        )
-        session.setMetadata(
-            MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentSubtitle)
-                .build()
-        )
-    }
-
-    private fun buildNotification(): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPi = PendingIntent.getActivity(
-            this, 0, openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        fun actionPi(action: String, reqCode: Int): PendingIntent {
-            val i = Intent(this, TtsForegroundService::class.java).apply { this.action = action }
-            return PendingIntent.getService(
-                this, reqCode, i,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        }
-
-        val toggleIcon = if (isPlayingState) R.drawable.ic_pause else R.drawable.ic_play
-        val toggleLabel = if (isPlayingState) "Tạm dừng" else "Đọc tiếp"
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_audio)
-            .setContentTitle(currentTitle)
-            .setContentText(currentSubtitle)
-            .setContentIntent(contentPi)
-            .setOngoing(isPlayingState)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(R.drawable.ic_prev, "Trước", actionPi(ACTION_PREV, 1))
-            .addAction(toggleIcon, toggleLabel, actionPi(ACTION_TOGGLE, 2))
-            .addAction(R.drawable.ic_next, "Tiếp", actionPi(ACTION_NEXT, 3))
-            .addAction(R.drawable.ic_stop, "Tắt", actionPi(ACTION_STOP, 4))
-            .setStyle(
-                MediaStyle()
-                    .setMediaSession(mediaSession?.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2)
-            )
-            .build()
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "Đọc ngầm Học Thuộc Song Ngữ",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Điều khiển đọc sách khi tắt màn hình"
-                setShowBadge(false)
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(ch)
-        }
+    // Không gọi webView.onPause() để JS & WebView vẫn nhận lệnh đọc câu kế tiếp khi tắt màn hình
+    override fun onPause() {
+        super.onPause()
     }
 
     override fun onDestroy() {
-        speakSeq.incrementAndGet()
-        cancelDelaysOnMain()
-        releaseWakeLock()
-        abandonAudioFocus()
-        mediaSession?.release()
-        tts?.stop()
-        tts?.shutdown()
+        TtsForegroundService.jsBridgeEvaluator = null
+        if (isServiceBound) {
+            unbindService(serviceConnection)
+            isServiceBound = false
+        }
+        webView.destroy()
         super.onDestroy()
+    }
+
+    inner class AndroidTtsBridge {
+        @JavascriptInterface
+        fun speakWithVoice(text: String, langTag: String, voiceName: String, rate: Float, utteranceId: String) {
+            ttsService?.speakWithVoice(text, langTag, voiceName, rate, utteranceId)
+        }
+
+        @JavascriptInterface
+        fun speakPair(
+            text1: String, lang1: String, voice1: String,
+            text2: String, lang2: String, voice2: String,
+            gapMs: Int, rate: Float, utteranceId: String
+        ) {
+            ttsService?.speakPair(
+                text1, lang1, voice1,
+                text2, lang2, voice2,
+                gapMs.toLong(), rate, utteranceId
+            )
+        }
+
+        @JavascriptInterface
+        fun prefetchText(text: String, langTag: String, voiceName: String, rate: Float) {
+            ttsService?.prefetchText(text, langTag, voiceName, rate)
+        }
+
+        @JavascriptInterface
+        fun stopSpeaking() {
+            ttsService?.stopSpeaking()
+        }
+
+        @JavascriptInterface
+        fun scheduleDelay(delayMs: Int, delayId: String) {
+            ttsService?.scheduleDelay(delayMs.toLong(), delayId)
+        }
+
+        @JavascriptInterface
+        fun cancelDelays() {
+            ttsService?.cancelDelays()
+        }
+
+        @JavascriptInterface
+        fun setPlayingState(isPlaying: Boolean, title: String, subtitle: String) {
+            ttsService?.setPlayingState(isPlaying, title, subtitle)
+        }
+
+        @JavascriptInterface
+        fun getVoicesJson(): String {
+            return ttsService?.getVoicesJson() ?: "[]"
+        }
+
+        @JavascriptInterface
+        fun exportTextFile(filename: String, content: String) {
+            runOnUiThread {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val cv = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                        if (uri != null) {
+                            contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                            Toast.makeText(this@MainActivity, "✅ Đã lưu vào thư mục Downloads/$filename", Toast.LENGTH_LONG).show()
+                            return@runOnUiThread
+                        }
+                    }
+                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: filesDir
+                    val f = File(dir, filename)
+                    f.writeText(content, Charsets.UTF_8)
+                    Toast.makeText(this@MainActivity, "✅ Đã lưu: ${f.absolutePath}", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Lỗi lưu file: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 }
