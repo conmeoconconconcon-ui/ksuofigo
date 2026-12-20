@@ -181,6 +181,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun speakPair(
+            text1: String, lang1: String, voice1: String,
+            text2: String, lang2: String, voice2: String,
+            gapMs: Int, rate: Float, utteranceId: String
+        ) {
+            ttsService?.speakPair(
+                text1, lang1, voice1,
+                text2, lang2, voice2,
+                gapMs.toLong(), rate, utteranceId
+            )
+        }
+
+        @JavascriptInterface
+        fun prefetchText(text: String, langTag: String, voiceName: String, rate: Float) {
+            ttsService?.prefetchText(text, langTag, voiceName, rate)
+        }
+
+        @JavascriptInterface
         fun stopSpeaking() {
             ttsService?.stopSpeaking()
         }
