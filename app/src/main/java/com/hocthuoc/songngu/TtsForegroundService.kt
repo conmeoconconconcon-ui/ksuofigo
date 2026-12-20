@@ -28,6 +28,7 @@ import androidx.media.app.NotificationCompat.MediaStyle
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
 
@@ -50,15 +51,17 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val speakSeq = AtomicLong(0L)
 
     private var tts: TextToSpeech? = null
     @Volatile private var isTtsReady = false
-    private var pendingSpeakRunnable: Runnable? = null
+    private var pendingSpeakTask: Runnable? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var mediaSession: MediaSessionCompat? = null
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
 
     private var isPlayingState = false
     private var currentTitle = "Học Thuộc Song Ngữ"
@@ -66,6 +69,22 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     private var isForegroundStarted = false
 
     private val delayRunnables = mutableMapOf<String, Runnable>()
+
+    // Dùng duy nhất 1 listener để Android không tự bắn AUDIOFOCUS_LOSS ngược lại chính app
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                sendMediaControl("stop")
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasAudioFocus = false
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -116,11 +135,10 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                     evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(uid)});")
                 }
             })
-            // Refresh JS voice list once native TTS is ready
             evalJs("typeof populateVoices === 'function' && populateVoices();")
-            pendingSpeakRunnable?.let {
+            pendingSpeakTask?.let {
                 mainHandler.post(it)
-                pendingSpeakRunnable = null
+                pendingSpeakTask = null
             }
         }
     }
@@ -142,7 +160,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
             wakeLock?.setReferenceCounted(false)
         }
         if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(4 * 60 * 60 * 1000L) // tối đa 4 tiếng mỗi phiên
+            wakeLock?.acquire(4 * 60 * 60 * 1000L)
         }
     }
 
@@ -152,92 +170,141 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {}
     }
 
-    private fun requestAudioFocus() {
+    private fun ensureAudioFocus() {
+        if (hasAudioFocus) return
         val am = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
                 .build()
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener { focusChange ->
-                    if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-                        sendMediaControl("stop")
-                    }
-                }
-                .build()
-            audioFocusRequest = req
+                .also { audioFocusRequest = it }
             am.requestAudioFocus(req)
         } else {
             @Suppress("DEPRECATION")
-            am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            am.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            )
         }
+        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
     }
 
     private fun abandonAudioFocus() {
+        if (!hasAudioFocus && audioFocusRequest == null) return
         val am = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            am.abandonAudioFocus(null)
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusChangeListener)
+            }
+        } catch (_: Exception) {}
+        hasAudioFocus = false
     }
 
     fun speakWithVoice(text: String, langTag: String, voiceName: String, rate: Float, utteranceId: String) {
+        val mySeq = speakSeq.incrementAndGet()
         val task = Runnable {
-            val engine = tts ?: return@Runnable
-            requestAudioFocus()
+            if (mySeq != speakSeq.get()) return@Runnable
+            val cleaned = text.trim()
+            if (cleaned.isEmpty()) {
+                evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(utteranceId)});")
+                return@Runnable
+            }
+            val engine = tts
+            if (engine == null) {
+                evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(utteranceId)});")
+                return@Runnable
+            }
+
+            ensureAudioFocus()
             acquireWakeLock()
 
             var voiceApplied = false
             if (voiceName.isNotBlank()) {
-                val match = engine.voices?.firstOrNull { it.name == voiceName }
-                if (match != null) {
-                    engine.voice = match
-                    voiceApplied = true
-                }
+                try {
+                    val match = engine.voices?.firstOrNull { it.name == voiceName }
+                    if (match != null) {
+                        val rc = engine.setVoice(match)
+                        voiceApplied = (rc == TextToSpeech.SUCCESS)
+                    }
+                } catch (_: Exception) {}
             }
             if (!voiceApplied) {
-                val locale = when {
-                    langTag.startsWith("zh", ignoreCase = true) -> Locale.SIMPLIFIED_CHINESE
-                    langTag.startsWith("vi", ignoreCase = true) -> Locale("vi", "VN")
-                    else -> Locale.forLanguageTag(langTag)
-                }
-                engine.language = locale
+                try {
+                    val locale = when {
+                        langTag.startsWith("zh", ignoreCase = true) -> Locale.SIMPLIFIED_CHINESE
+                        langTag.startsWith("vi", ignoreCase = true) -> Locale("vi", "VN")
+                        else -> Locale.forLanguageTag(langTag)
+                    }
+                    engine.language = locale
+                } catch (_: Exception) {}
             }
-            engine.setSpeechRate(rate.coerceIn(0.3f, 6.0f))
+            try {
+                engine.setSpeechRate(rate.coerceIn(0.3f, 6.0f))
+            } catch (_: Exception) {}
+
+            val maxLen = try {
+                TextToSpeech.getMaxSpeechInputLength().coerceAtLeast(500)
+            } catch (_: Exception) { 3500 }
+            val safeText = if (cleaned.length > maxLen) cleaned.substring(0, maxLen) else cleaned
 
             val params = Bundle().apply {
                 putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
             }
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            val speakResult = try {
+                engine.speak(safeText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            } catch (_: Exception) {
+                TextToSpeech.ERROR
+            }
+            if (speakResult == TextToSpeech.ERROR) {
+                evalJs("window._onNativeTtsDone && window._onNativeTtsDone(${JSONObject.quote(utteranceId)});")
+            }
         }
 
-        if (isTtsReady) {
-            mainHandler.post(task)
-        } else {
-            pendingSpeakRunnable = task
+        mainHandler.post {
+            if (isTtsReady) {
+                task.run()
+            } else {
+                pendingSpeakTask = task
+            }
         }
     }
 
     fun stopSpeaking() {
-        pendingSpeakRunnable = null
-        cancelDelays()
-        try { tts?.stop() } catch (_: Exception) {}
+        speakSeq.incrementAndGet()
+        mainHandler.post {
+            pendingSpeakTask = null
+            cancelDelaysOnMain()
+            try { tts?.stop() } catch (_: Exception) {}
+        }
     }
 
     fun scheduleDelay(delayMs: Long, delayId: String) {
-        val r = Runnable {
-            delayRunnables.remove(delayId)
-            evalJs("window._onNativeDelayDone && window._onNativeDelayDone(${JSONObject.quote(delayId)});")
+        mainHandler.post {
+            val r = Runnable {
+                delayRunnables.remove(delayId)
+                evalJs("window._onNativeDelayDone && window._onNativeDelayDone(${JSONObject.quote(delayId)});")
+            }
+            delayRunnables.remove(delayId)?.let { mainHandler.removeCallbacks(it) }
+            delayRunnables[delayId] = r
+            mainHandler.postDelayed(r, delayMs.coerceAtLeast(0L))
         }
-        delayRunnables[delayId] = r
-        mainHandler.postDelayed(r, delayMs.coerceAtLeast(0L))
     }
 
     fun cancelDelays() {
+        mainHandler.post { cancelDelaysOnMain() }
+    }
+
+    private fun cancelDelaysOnMain() {
         delayRunnables.values.forEach { mainHandler.removeCallbacks(it) }
         delayRunnables.clear()
     }
@@ -261,37 +328,40 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun setPlayingState(playing: Boolean, title: String, subtitle: String) {
-        isPlayingState = playing
-        if (title.isNotBlank()) currentTitle = title
-        if (subtitle.isNotBlank()) currentSubtitle = subtitle
+        mainHandler.post {
+            isPlayingState = playing
+            if (title.isNotBlank()) currentTitle = title
+            if (subtitle.isNotBlank()) currentSubtitle = subtitle
 
-        updateMediaSessionState()
+            updateMediaSessionState()
 
-        if (playing) {
-            acquireWakeLock()
-            val notif = buildNotification()
-            if (!isForegroundStarted) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            if (playing) {
+                ensureAudioFocus()
+                acquireWakeLock()
+                val notif = buildNotification()
+                if (!isForegroundStarted) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                    } else {
+                        startForeground(NOTIF_ID, notif)
+                    }
+                    isForegroundStarted = true
                 } else {
-                    startForeground(NOTIF_ID, notif)
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, notif)
                 }
-                isForegroundStarted = true
             } else {
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIF_ID, notif)
-            }
-        } else {
-            abandonAudioFocus()
-            releaseWakeLock()
-            if (isForegroundStarted) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    stopForeground(true)
+                abandonAudioFocus()
+                releaseWakeLock()
+                if (isForegroundStarted) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
+                    isForegroundStarted = false
                 }
-                isForegroundStarted = false
             }
         }
     }
@@ -388,7 +458,8 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        cancelDelays()
+        speakSeq.incrementAndGet()
+        cancelDelaysOnMain()
         releaseWakeLock()
         abandonAudioFocus()
         mediaSession?.release()
